@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SUBSPACE RACING!</title>
+<style>
+html, body { margin:0; height:100%; overflow:hidden; }
+canvas { width:100vw; height:100vh; display:block; image-rendering:pixelated; }
+</style>
+</head>
+<body>
+<canvas id="screen" width="1280" height="720"></canvas>
+<script>
+const canvas = document.getElementById('screen');
+const gl = canvas.getContext('webgl');
+
+// Vertex shader (just covers the whole screen)
+const vertexSrc = `
+attribute vec2 aPosition;
+varying vec2 v_uv;
+void main() {
+  v_uv = (aPosition + 1.0) * 0.5; // map [-1,1] → [0,1]
+  gl_Position = vec4(aPosition, 0.0, 1.0);
+}
+`;
+
+// Fragment shader: GPU version of your triangle + pointLineTest
+const fragmentSrc = `
+precision mediump float;
+uniform float uTime;
+uniform vec2 uResolution;
+
+// Creating the camera variable
+uniform float uCamera[6];
+
+// Creating the panel variables
+uniform int u_page;
+uniform int u_panel;
+uniform int u_soul;
+uniform int u_soul2;
+
+// Texture stuff
+uniform sampler2D u_texture;
+varying vec2 v_uv;
+
+// you know what this does
+bool isEven(int n) {
+    return fract(float(n) * 0.5) == 0.0;
+}
+
+//Original pointLineTest function translated to GLSL
+int pointLineTest(vec2 a, vec2 b, vec2 p) {
+    float value = (b.x - a.x)*(p.y - a.y) - (b.y - a.y)*(p.x - a.x);
+    float epsilon = 1e-6;
+    if (value > epsilon) return 0;  // Left of line (a→b)
+    if (value < -epsilon) return 1; // Right of line (a→b)
+    return -1;                      // On the line
+}
+
+// Rotation function translated to GLSL
+vec2 rotateYZ(float a, float b, float ca, float cb, float angle) {
+    float da = a - ca;
+    float db = b - cb;
+    float theta = atan(db, da);
+    float radius = length(vec2(da, db));
+    float newTheta = theta + angle;
+    return vec2(ca + cos(newTheta) * radius, cb + sin(newTheta) * radius);
+}
+
+// POINT function translated to GLSL
+vec3 POINT(vec3 p, float camera[6], vec2 canvasSize) {
+
+  // Force all elements of camera[] to exist
+  float _dummy = camera[0] + camera[1] + camera[2] + camera[3] + camera[4] + camera[5];
+  _dummy; // do nothing with it
+
+  float x = p.x;
+  float y = p.y;
+  float z = p.z;
+
+  // First rotation (pitch around X → rotate YZ)
+
+  // Second rotation (yaw around Y → rotate XZ)
+  vec2 rot2 = rotateYZ(x, z, camera[0], camera[2] - 640.0, camera[4]);
+  x = rot2.x;
+  z = rot2.y;
+
+  vec2 rot1 = rotateYZ(y, z, camera[1], camera[2] - 640.0, camera[3]);
+  y = rot1.x;
+  z = rot1.y;
+
+  // Camera translation
+  x -= camera[0];
+  y -= camera[1];
+  z -= camera[2];
+
+  //z -= camera[5];
+
+  // Perspective scaling
+  x = x * (canvasSize.x / (640.0 + z));
+  z = z * canvasSize.y / canvasSize.x;
+  y = y * (canvasSize.y / (360.0 + z));
+
+  return vec3(x, y, z);
+}
+
+// Function to get Z based on a triangle
+// Interpolate Z for a point inside a triangle using barycentric coordinates
+float getZFromTriangle(vec2 p, vec3 a, vec3 b, vec3 c) {
+    // Vectors in XY plane
+    vec2 v0 = b.xy - a.xy;
+    vec2 v1 = c.xy - a.xy;
+    vec2 v2 = p - a.xy;
+
+    // Dot products
+    float d00 = dot(v0, v0);
+    float d01 = dot(v0, v1);
+    float d11 = dot(v1, v1);
+    float d20 = dot(v2, v0);
+    float d21 = dot(v2, v1);
+
+    float denom = d00 * d11 - d01 * d01;
+
+    // Avoid division by zero
+    if (abs(denom) < 1e-6) {
+        return a.z; // fallback: degenerate triangle, return one vertex
+    }
+
+    // Barycentric coordinates
+    float v = (d11 * d20 - d01 * d21) / denom;
+    float w = (d00 * d21 - d01 * d20) / denom;
+    float u = 1.0 - v - w;
+
+    // Interpolated Z
+    return u * a.z + v * b.z + w * c.z;
+}
+
+// Compute the normalized 3D normal of a triangle
+vec3 triangleNormal(vec3 p0, vec3 p1, vec3 p2) {
+    vec3 u = p1 - p0;
+    vec3 v = p2 - p0;
+    return normalize(cross(u, v)); // cross product gives the perpendicular direction
+}
+
+
+// Triangle test using your CPU logic
+vec3 triangle(vec3 p1, vec3 p2, vec3 p3, vec2 uv, vec3 colour, vec3 currentColor, inout float minZ, float camera[6]) {
+    if (p1.z < -300.0 && p2.z < -300.0 && p3.z < -300.0)
+    {
+      p1.x = 1000.0;
+      p1.y = 1000.0;
+      p2.x = 1000.0;
+      p2.y = 1000.0;
+      p3.x = 1000.0;
+      p3.y = 1000.0;
+    }
+    float minX = min(min(p1.x, p2.x), p3.x);
+    float maxX = max(max(p1.x, p2.x), p3.x);
+    float minY = min(min(p1.y, p2.y), p3.y);
+    float maxY = max(max(p1.y, p2.y), p3.y);
+
+    if (uv.x >= minX && uv.x <= maxX && uv.y >= minY && uv.y <= maxY) {
+        int t1 = pointLineTest(p1.xy, p2.xy, p3.xy);
+        int t2 = pointLineTest(p1.xy, p2.xy, uv);
+        int t3 = pointLineTest(p1.xy, p3.xy, p2.xy);
+        int t4 = pointLineTest(p1.xy, p3.xy, uv);
+        int t5 = pointLineTest(p3.xy, p2.xy, p1.xy);
+        int t6 = pointLineTest(p3.xy, p2.xy, uv);
+
+        float Z = getZFromTriangle(uv, p1, p2, p3);
+
+        vec3 normalTriangle = triangleNormal(p1, p2, p3);
+        float triangleShade = (normalTriangle.x+normalTriangle.y+normalTriangle.z)/3.0;
+
+        if (t1 == t2 && t3 == t4 && t5 == t6 && Z < minZ && Z > -300.0 && colour != vec3(1.0, 1.0, 1.0)) {
+            minZ = Z;
+            // colour.r -= triangleShade;
+            // colour.g -= triangleShade;
+            // colour.b -= triangleShade;
+            return colour; // inside → overwrite
+        }
+    }
+
+    return currentColor; // outside → keep whatever it was
+}
+
+// Function to make a textured triangle
+vec2 texture(vec3 p1, vec3 p2, vec3 p3, vec2 uv1, vec2 uv2, vec2 uv3, vec2 uv)
+{
+  float minX = min(min(p1.x, p2.x), p3.x);
+  float maxX = max(max(p1.x, p2.x), p3.x);
+  float minY = min(min(p1.y, p2.y), p3.y);
+  float maxY = max(max(p1.y, p2.y), p3.y);
+
+  float minU; 
+  if (minX == p1.x) { minU = uv1.x; } 
+  else if (minX == p2.x) { minU = uv2.x; } 
+  else if (minX == p3.x) { minU = uv3.x; } 
+  
+  float maxU; 
+  if (maxX == p1.x) { maxU = uv1.x; } 
+  else if (maxX == p2.x) { maxU = uv2.x; } 
+  else if (maxX == p3.x) { maxU = uv3.x; } 
+  
+  float minV; 
+  if (minY == p1.y) { minV = uv1.y; } 
+  else if (minY == p2.y) { minV = uv2.y; } 
+  else if (minY == p3.y) { minV = uv3.y; } 
+  
+  float maxV; 
+  if (maxY == p1.y) { maxV = uv1.y; } 
+  else if (maxY == p2.y) { maxV = uv2.y; } 
+  else if (maxY == p3.y) { maxV = uv3.y; }
+
+
+  float distanceX = maxX - minX;
+  float distanceY = maxY - minY;
+
+  float normalizeU = (maxX - uv.x)/distanceX;
+  float normalizeV = (maxY - uv.y)/distanceY;
+
+  float rangeU = maxU - minU;
+  float rangeV = maxV - minV;
+
+  float trueU = (normalizeU*rangeU) + minU;
+  float trueV = (normalizeV*rangeV) + minV;
+
+  return vec2(trueU, trueV);
+
+}
+
+// Simple pseudo-random function
+float random(vec2 st) {
+    float r = fract(sin(dot(st.xy, vec2(12.9898, 78.233))) * 43758.5453 + uTime);
+    return floor(r + 0.5); // rounds to 0.0 or 1.0
+}
+
+// Create a panel function
+// Cant pass literals in this function usually because webGL is gay af
+vec3 panel(vec2 topLeft1, vec2 bottomRight1, vec2 topLeft, vec2 bottomRight, float width1, float height1, vec2 uv, sampler2D u_texture, float uCamera[6], vec3 color, float minZ)
+{
+  vec2 p1 = vec2(bottomRight1.x, topLeft1.y);
+  vec2 p2 = vec2(topLeft1.x, topLeft1.y);
+  vec2 p3 = vec2(bottomRight1.x, bottomRight1.y);
+  vec2 p4 = vec2(topLeft1.x, bottomRight1.y);
+
+  vec3 replaceColor = vec3(0.0);
+
+  vec2 size = bottomRight - topLeft;
+  size = vec2(
+      (abs(size.x) > 1e-6) ? size.x : 1e-6,
+      (abs(size.y) > 1e-6) ? size.y : 1e-6
+  );
+
+  float dih1 = ((bottomRight1.y/(size.y)) * 360.0 - 180.0);
+  float dih2 = ((topLeft1.y/(size.y)) * 360.0 - 180.0);
+  float midPoint = (dih1 + dih2)/2.0;
+  float moreStuff = ((topLeft1.y/(size.y)) * 360.0 - 180.0);
+  float otherStuff = (((topLeft1.y - topLeft.y)/(size.y)) * 360.0 - 180.0);
+  float yDiff = (midPoint*2.0) - (moreStuff - otherStuff);
+
+  // Triangle 1 (top-left to bottom-right diagonal)
+  replaceColor = triangle(
+      POINT(vec3( (((p1.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p1.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+      POINT(vec3( (((p2.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p2.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+      POINT(vec3( (((p3.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p3.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+      uv,
+      texture2D(
+          u_texture,
+          texture(
+              POINT(vec3((((p1.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p1.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+              POINT(vec3((((p2.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p2.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+              POINT(vec3((((p3.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p3.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+              vec2((bottomRight1.x/width1) - (p1.x/width1) + (topLeft1.x/width1), p1.y/height1),
+              vec2((bottomRight1.x/width1) - (p2.x/width1) + (topLeft1.x/width1), p2.y/height1),
+              vec2((bottomRight1.x/width1) - (p3.x/width1) + (topLeft1.x/width1), p3.y/height1),
+              uv
+          )
+      ).rgb,
+      color,
+      minZ,
+      uCamera
+    );
+
+    if (replaceColor != color)
+    {
+      return replaceColor;
+    }
+
+    // Triangle 2 (bottom-right to top-left diagonal)
+    replaceColor = triangle(
+        POINT(vec3( (((p2.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p2.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+        POINT(vec3( (((p4.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p4.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+        POINT(vec3( (((p3.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p3.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+        uv,
+        texture2D(
+            u_texture,
+            texture(
+                POINT(vec3((((p2.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p2.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+                POINT(vec3((((p4.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p4.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+                POINT(vec3((((p3.x-topLeft.x)/(size.x)) * 640.0 - 320.0 ), ((p3.y/(size.y)) * 360.0 - 180.0) - yDiff , 0.0), uCamera, vec2(1280.0, 720.0)),
+                vec2((bottomRight1.x/width1) - (p2.x/width1) + (topLeft1.x/width1), p2.y/height1),
+                vec2((bottomRight1.x/width1) - (p4.x/width1) + (topLeft1.x/width1), p4.y/height1),
+                vec2((bottomRight1.x/width1) - (p3.x/width1) + (topLeft1.x/width1), p3.y/height1),
+                uv
+            )
+        ).rgb,
+        color,
+        minZ,
+        uCamera
+    );
+
+    return replaceColor;
+  }
+
+vec2 findTL(float x, float y, float xDiff, float yDiff)
+{
+  return vec2(x - (xDiff * 56.931), y - (yDiff * 56.931));
+}
+
+vec2 findBR(float x, float y, float xDiff, float yDiff)
+{
+  return vec2(x + (xDiff * 56.931), y + (yDiff * 56.931));
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy;
+  uv.x -= 1280.0/2.0;
+  uv.y -= 720.0/2.0;
+
+  float width = 4000.0;
+
+  // minZ is equal to infinity
+  float minZ = 1.0/0.0;
+
+  // Image stuff
+  //vec4 texColor = texture2D(u_texture, v_uv);
+
+  // Default background
+  // vec3 color = vec3(
+  //     random(vec2(gl_FragCoord.xy + 1.0)),
+  //     random(vec2(gl_FragCoord.xy + 1.0)),
+  //     random(vec2(gl_FragCoord.xy + 1.0))
+  // );
+
+  vec3 color = vec3(
+      1.0,
+      1.0,
+      1.0
+  );
+
+  float opacity = 1.0;
+
+float width1 = 4000.0;
+float height1 = 5711.0;
+
+// centimeters to pixels = 56.931 pixels for every centimeter
+
+// pages
+
+vec2 healthTL = findTL(98.0, 4927.0, 0.5, 0.5);
+vec2 healthBR = findBR(98.0, 4927.0, 27.2, 22.0);
+vec2 hh1 = vec2(98.0, 4927.0);
+vec2 hh2 = vec2(431.0, 5007.0);
+
+vec2 pageTL = vec2(0.0);
+vec2 pageBR = vec2(0.0);
+vec2 p1 = vec2(0.0);
+vec2 p2 = vec2(0.0);
+vec2 p3 = vec2(0.0);
+vec2 p4 = vec2(0.0);
+vec2 p5 = vec2(0.0);
+vec2 p6 = vec2(0.0);
+vec2 p7 = vec2(0.0);
+vec2 p8 = vec2(0.0);
+vec2 p9 = vec2(0.0);
+vec2 p10 = vec2(0.0);
+vec2 p11 = vec2(0.0);
+vec2 p12 = vec2(0.0);
+vec2 p13 = vec2(0.0);
+vec2 p14 = vec2(0.0);
+vec2 p15 = vec2(0.0);
+vec2 p16 = vec2(0.0);
+
+vec2 soulTL = vec2(0.0);
+vec2 soulBR = vec2(0.0);
+vec2 labelTL = vec2(0.0);
+vec2 labelBR = vec2(0.0);
+vec2 l1 = vec2(0.0);
+vec2 l2 = vec2(0.0);
+vec2 s1 = vec2(0.0);
+vec2 s2 = vec2(0.0);
+
+vec2 soul2TL = vec2(0.0);
+vec2 soul2BR = vec2(0.0);
+vec2 label2TL = vec2(0.0);
+vec2 label2BR = vec2(0.0);
+vec2 l2_1 = vec2(0.0);
+vec2 l2_2 = vec2(0.0);
+vec2 s2_1 = vec2(0.0);
+vec2 s2_2 = vec2(0.0);
+
+vec2 playerTL = vec2(0.0);
+vec2 playerBR = vec2(0.0);
+vec2 pp1 = vec2(0.0);
+vec2 pp2 = vec2(0.0);
+
+vec2 enemyTL = vec2(0.0);
+vec2 enemyBR = vec2(0.0);
+vec2 ee1 = vec2(0.0);
+vec2 ee2 = vec2(0.0);
+
+// pages
+if (u_page == 1)
+{
+  pageTL = vec2(0.0, 0.0);
+  pageBR = vec2(1580.0, 1200.0);
+  p1 = vec2(0.0, 0.0);
+  p2 = vec2(492.0, 426.0);
+  p3 = vec2(492.0, 0.0);
+  p4 = vec2(1200.0, 419.0);
+  p5 = vec2(1194.0, 0.0);
+  p6 = vec2(1580.0, 405.0);
+  p7 = vec2(0.0, 426.0);
+  p8 = vec2(545.0, 1200.0);
+  p9 = vec2(1050.0, 400.0);
+  p10 = vec2(1580.0, 1200.0);
+  p11 = vec2(492.0, 415.0);
+  p12 = vec2(1052.0, 1200.0);
+}
+else if (u_page == 2)
+{
+  pageTL = vec2(2405.0, 0.0);
+  pageBR = vec2(4000.0, 1222.0);
+  p1 = vec2(2405.0, 0.0);
+  p2 = vec2(2901.0, 422.0);
+  p3 = vec2(2901.0, 0.0);
+  p4 = vec2(3475.0, 577.0);
+  p5 = vec2(3475.0, 0.0);
+  p6 = vec2(4000.0, 568.0);
+  p7 = vec2(0.0, 422.0);
+  p8 = vec2(3512.0, 1222.0);
+  p9 = vec2(3475.0, 550.0);
+  p10 = vec2(4000.0, 1222.0);
+}
+else if (u_page == 3)
+{
+  pageTL = vec2(0.0, 2780.0);
+  pageBR = vec2(1587.0, 4000.0);
+  p1 = vec2(0.0, 2780.0);
+  p2 = vec2(534.0, 4000.0);
+  p3 = vec2(534.0, 2780.0);
+  p4 = vec2(1080.0, 4000.0);
+  p5 = vec2(1080.0, 2780.0);
+  p6 = vec2(1587.0, 4000.0);
+}
+else if (u_page == 4)
+{
+  pageTL = vec2(2412.0, 2773.0);
+  pageBR = vec2(4000.0, 4000.0);
+  p1 = vec2(2412.0, 2773.0);
+  p2 = vec2(2980.0, 3226.0);
+  p3 = vec2(2980.0, 2773.0);
+  p4 = vec2(3543.0, 3212.0);
+  p5 = vec2(3543.0, 2773.0);
+  p6 = vec2(4000.0, 3212.0);
+  p7 = vec2(2412.0, 3241.0);
+  p8 = vec2(2806.0, 4000.0);
+  p9 = vec2(2412.0, 3230.0);
+  p10 = vec2(3304.0, 3574.0);
+  p11 = vec2(3307.0, 3212.0);
+  p12 = vec2(4000.0, 3574.0);
+  p13 = vec2(2806.0, 3574.0);
+  p14 = vec2(3464.0, 3997.0);
+  p15 = vec2(3465.0, 3574.0);
+  p16 = vec2(4000.0, 4000.0);
+}
+else if (u_page == 5)
+{
+  pageTL = findTL(13.0, 1220.0, 6.5, 2.2);
+  pageBR = findBR(13.0, 1220.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(13.0, 1220.0);
+  p2 = vec2(893.0, 2029.0);
+
+  // Precompute coordinates for each panel
+    vec2 hh1_1 = vec2(602.0, 4920.0);
+    vec2 hh2_1 = vec2(1203.0, 5053.0);
+
+    vec2 hh1_2 = vec2(96.0, 5004.0);
+    vec2 hh2_2 = vec2(420.0, 5100.0);
+
+    vec2 hh1_3 = vec2(1632.0, 3755.0);
+    vec2 hh2_3 = vec2(2168.0, 3921.0);
+    vec2 healthTL_3 = findTL(1632.0, 3755.0, 11.0, 16.5);
+    vec2 healthBR_3 = findBR(1632.0, 3755.0, 17.0, 5.4);
+
+    // Compute all three panels, multiply by masks, sum
+    color = panel(hh1_1, hh2_1, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+    color = panel(hh1_2, hh2_2, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+    color = panel(hh1_3, hh2_3, healthTL_3, healthBR_3, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+else if (u_page == 6)
+{
+  pageTL = findTL(3075.0, 4853.0, 6.5, 2.2);
+  pageBR = findBR(3075.0, 4853.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(3075.0, 4853.0);
+  p2 = vec2(3947.0, 5650.0);
+}
+else if (u_page == 7)
+{
+  pageTL = findTL(1841.0, 1260.0, 6.5, 2.2);
+  pageBR = findBR(1841.0, 1260.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(1841.0, 1260.0);
+  p2 = vec2(2707.0, 2069.0);
+}
+else if (u_page == 8)
+{
+  pageTL = findTL(2742.0, 1250.0, 6.5, 2.2);
+  pageBR = findBR(2742.0, 1250.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(2742.0, 1250.0);
+  p2 = vec2(3611.0, 2045.0);
+}
+else if (u_page == 9)
+{
+  pageTL = findTL(952.0, 1197.0, 6.5, 2.2);
+  pageBR = findBR(952.0, 1197.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(952.0, 1197.0);
+  p2 = vec2(1819.0, 2007.0);
+}
+else if (u_page == 10)
+{
+  pageTL = findTL(40.0, 3997.0, 6.5, 2.2);
+  pageBR = findBR(40.0, 3997.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(40.0, 3997.0);
+  p2 = vec2(916.0, 4778.0);
+}
+else if (u_page == 11)
+{
+  pageTL = findTL(1857.0, 4033.0, 6.5, 2.2);
+  pageBR = findBR(1857.0, 4033.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(1857, 4033.0);
+  p2 = vec2(2731.0, 4822.0);
+}
+else if (u_page == 12)
+{
+  // remeasure this stuff
+  pageTL = findTL(1857.0 + 990.0, 4023.0, 6.5, 2.2);
+  pageBR = findBR(1857.0 + 990.0, 4023.0, 6.5 + 15.0, 5.4 + 13.6);
+
+  p1 = vec2(1857.0 + 990.0, 4023.0);
+  p2 = vec2(2731.0 + 990.0, 4812.0);
+}
+
+if (u_soul == 1 && u_page > 4)
+{
+  soulTL = findTL(23.0, 2153.0, 0.0, 6.1);
+  soulBR = findBR(23.0, 2153.0, 27.7, 10.8+5.0);
+  s1 = vec2(23.0, 2140.0);
+  s2 = vec2(393.0, 2778.0);
+}
+if (u_soul == 0 && u_page > 4)
+{
+  soulTL = findTL(402.0, 2163.0, 0.0, 6.1);
+  soulBR = findBR(402.0, 2163.0, 27.7, 10.8+5.0);
+  s1 = vec2(402.0, 2079.0);
+  s2 = vec2(762.0, 2777.0);
+}
+if ((u_soul == 1 || u_soul == 0) && u_page > 4)
+{
+  labelTL = findTL(402.0, 2163.0, 0.0, 6.1);
+  labelBR = findBR(402.0, 2163.0, 27.7, 10.8+5.0);
+  l1 = vec2(402.0, 2050.0);
+  l2 = vec2(762.0, 2150.0);
+}
+
+if (u_soul == 2 && u_page > 4)
+{
+  soulTL = findTL(1653.0, 11.0, 0.0, 4.1);
+  soulBR = findBR(1653.0, 11.0, 27.7, 10.8+5.0);
+  s1 = vec2(1653.0, 11.0);
+  s2 = vec2(2009.0, 598.0);
+}
+if (u_soul == 3 && u_page > 4)
+{
+  soulTL = findTL(1653.0, 621.0, 0.0, 6.1);
+  soulBR = findBR(1653.0, 621.0, 27.7, 10.8+5.0);
+  s1 = vec2(1640.0, 611.0);
+  s2 = vec2(2010.0, 1180.0);
+}
+if ((u_soul == 2 || u_soul == 3) && u_page > 4)
+{
+  labelTL = findTL(1653.0, 11.0, 0.0, 4.1);
+  labelBR = findBR(1653.0, 11.0, 27.7, 10.8+5.0);
+  l1 = vec2(1653.0, 11.0);
+  l2 = vec2(2009.0, 70.0);
+}
+
+if ((u_soul2 == 1 || u_soul2 == 0) && u_page > 4)
+{
+  label2TL = findTL(2039.0, 18.0, 22.5, 4.5);
+  label2BR = findBR(2039.0, 18.0, 6.5, 17.0);
+  l2_1 = vec2(2039.0, 18.0);
+  l2_2 = vec2(2403.0, 70.0);
+}
+
+if (u_soul2 == 1 && u_page > 4)
+{
+  soul2TL = findTL(2039.0, 18.0, 22.5, 4.5);
+  soul2BR = findBR(2039.0, 18.0, 6.5, 17.0);
+  s2_1 = vec2(2039.0, 18.0);
+  s2_2 = vec2(2403.0, 762.0);
+}
+
+if (u_soul2 == 0 && u_page > 4)
+{
+  soul2TL = findTL(3630.0, 1281.0, 22.5, 5.5);
+  soul2BR = findBR(3630.0, 1281.0, 6.5, 15.0);
+  s2_1 = vec2(3630.0, 1280.0);
+  s2_2 = vec2(3985.0, 1823.0);
+}
+
+if ((u_soul2 == 2 || u_soul2 == 3) && u_page > 4)
+{
+  label2TL = findTL(3604.0, 1950.0, 22.5, 4.5);
+  label2BR = findBR(3604.0, 1950.0, 6.5, 17.0);
+  l2_1 = vec2(3604.0, 1945.0);
+  l2_2 = vec2(3972.0, 2020.0);
+}
+
+if (u_soul2 == 2 && u_page > 4)
+{
+  soul2TL = findTL(3604.0, 1950.0, 22.5, 4.5);
+  soul2BR = findBR(3604.0, 1950.0, 6.5, 17.0);
+  s2_1 = vec2(3604.0, 1945.0);
+  s2_2 = vec2(3972.0, 2765.0);
+}
+
+if (u_soul2 == 3 && u_page > 4)
+{
+  soul2TL = findTL(2061.0, 2919.0, 22.5, 5.5);
+  soul2BR = findBR(2061.0, 2919.0, 5.5, 17.0);
+  s2_1 = vec2(2061.0, 2919.0);
+  s2_2 = vec2(2354.0, 3692.0);
+}
+
+if (isEven(u_soul))
+{
+  playerTL = findTL(805.0, 2503.0, 2.0, 15.0);
+  playerBR = findBR(805.0, 2503.0, 15.0 + 6.3, 6.9);
+  pp1 = vec2(805.0, 2503.0);
+  pp2 = vec2(999.0, 2780.0);
+}
+else 
+{
+  playerTL = findTL(1028.0, 2490.0, 2.0, 15.0);
+  playerBR = findBR(1028.0, 2490.0, 15.0 + 6.3, 6.9);
+  pp1 = vec2(1028.0, 2490.0);
+  pp2 = vec2(1219.0, 2775.0);
+}
+
+if (isEven(u_soul2))
+{
+  enemyTL = findTL(3000.0, 2357.0, 20.0, 13.0);
+  enemyBR = findBR(3000.0, 2357.0, 7.6, 9.0);
+  ee1 = vec2(3000.0, 2357.0);
+  ee2 = vec2(3311.0, 2747.0);
+}
+else 
+{
+  enemyTL = findTL(3354.0, 2365.0, 20.0, 13.0);
+  enemyBR = findBR(3354.0, 2365.0, 7.6, 9.0);
+  ee1 = vec2(3354.0, 2365.0);
+  ee2 = vec2(3583.0, 2735.0);
+}
+
+// Panels (manually unrolled)
+
+if (uv.y < -270.0 && u_page > 4)
+{
+  color = vec3(0.0, 0.0, 1.0);
+}
+
+if (u_soul > -1 && u_page > 4)
+{
+  color = panel(l1, l2, labelTL, labelBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_soul > -1 && u_page > 4)
+{
+  color = panel(s1, s2, soulTL, soulBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+if (u_soul2 > -1 && u_page > 4)
+{
+  color = panel(l2_1, l2_2, label2TL, label2BR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+if (u_soul2 > -1 && u_page > 4)
+{
+  color = panel(s2_1, s2_2, soul2TL, soul2BR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+if (u_page > 4)
+{
+  color = panel(pp1, pp2, playerTL, playerBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+if (u_page > 4)
+{
+  color = panel(ee1, ee2, enemyTL, enemyBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+if (u_page > 4)
+{
+  color = panel(hh1, hh2, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+
+  healthTL = findTL(1337.0, 4918.0, 22.0, 0.5);
+  healthBR = findBR(1337.0, 4918.0, 6.0, 22.0);
+  hh1 = vec2(1337.0, 4918.0);
+  hh2 = vec2(1667.0, 5003.0);
+
+  color = panel(hh1, hh2, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+
+// if (u_panel > 1 && u_page == 5)
+// {
+//   hh1 = vec2(602.0, 4920.0);
+//   hh2 = vec2(1203.0, 5053.0);
+//   color = panel(hh1, hh2, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+// }
+// if (u_panel > 2 && u_page == 5)
+// {
+//   hh1 = vec2(96.0, 5004.0);
+//   hh2 = vec2(420.0, 5100.0);
+//   color = panel(hh1, hh2, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+// }
+// if (u_panel > 3 && u_page == 5)
+// {
+//   healthTL = findTL(1632.0, 3755.0, 11.0, 16.5);
+//   healthBR = findBR(1632.0, 3755.0, 17.0, 5.4);
+//   hh1 = vec2(1632.0, 3755.0);
+//   hh2 = vec2(2168.0, 3921.0);
+//   color = panel(hh1, hh2, healthTL, healthBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+// }
+
+
+
+if (u_panel > 0) {
+  color = panel(p1, p2, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 1) {
+  color = panel(p3, p4, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 2) {
+  color = panel(p5, p6, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 3) {
+  color = panel(p7, p8, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 4) {
+  color = panel(p9, p10, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 5) {
+  color = panel(p11, p12, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 6) {
+  color = panel(p13, p14, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+if (u_panel > 7) {
+  color = panel(p15, p16, pageTL, pageBR, width1, height1, uv, u_texture, uCamera, color, minZ);
+}
+
+//------------------------------------------------------------------------------------------
+
+  // Image filters
+  if (color == vec3(0.0, 0.0, 1.0))
+  {
+    if ( mod(floor(uv.x + uv.y), 4.0) < 2.0 ) 
+    {
+      color = vec3(0.0, 0.0, 0.0);
+    }
+    else
+    {
+      color = vec3(1.0, 1.0, 1.0);
+    }
+  }
+
+  if (color == vec3(1.0, 0.0, 0.0))
+  {
+    color = vec3(random(vec2(gl_FragCoord.xy + 1.0)), random(vec2(gl_FragCoord.xy + 1.0)), random(vec2(gl_FragCoord.xy + 1.0)));
+  }
+
+  float averageColor = (color.r + color.g + color.b)/3.0;
+  float redGreenColor;
+  if (averageColor > 0.7)
+  {
+    averageColor = 1.0;
+    redGreenColor = 0.9;
+  }
+  else
+  {
+    averageColor = 0.0;
+    redGreenColor = 0.0;
+  }
+
+  color = vec3(redGreenColor, redGreenColor, averageColor);
+
+  gl_FragColor = vec4(color, opacity);
+}
+`;
+
+// Compile shader helper
+function compileShader(src,type){
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader,src);
+    gl.compileShader(shader);
+    if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS)){
+        console.error(gl.getShaderInfoLog(shader));
+    }
+    return shader;
+}
+
+// Create program
+const vertexShader = compileShader(vertexSrc,gl.VERTEX_SHADER);
+const fragmentShader = compileShader(fragmentSrc,gl.FRAGMENT_SHADER);
+const program = gl.createProgram();
+gl.attachShader(program,vertexShader);
+gl.attachShader(program,fragmentShader);
+gl.linkProgram(program);
+gl.useProgram(program);
+
+// Fullscreen rectangle
+const vertices = new Float32Array([-1,-1,1,-1,-1,1,1,1]);
+const buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(program,"aPosition");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos,2,gl.FLOAT,false,0,0);
+
+// Uniforms
+const uTime = gl.getUniformLocation(program,"uTime");
+
+// Image stuff
+// Load texture
+const texture = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, texture);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+const img = new Image();
+img.src = "./tilemap.png"; // replace with your image
+img.onload = () => {
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+};
+
+// Bind texture uniform
+const u_texture = gl.getUniformLocation(program, "u_texture");
+gl.uniform1i(u_texture, 0);
+
+// Camera stuff
+let camera = [0, 0, 0, 0, 0, 0];
+const uCameraLoc = gl.getUniformLocation(program, "uCamera");
+function updateCameraValues() 
+{
+  gl.uniform1fv(uCameraLoc, new Float32Array(camera));
+}
+
+// Panel moving shit
+let panelPerPage = [6, 5, 3, 8, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+let page = 1;
+let panel = 1;
+let panelsInPage = panelPerPage[page-1];
+let soul = 0;
+let souls = 2;
+let soul2 = 0;
+function updatePanel()
+{
+  gl.uniform1i(gl.getUniformLocation(program, "u_page"), page);
+  gl.uniform1i(gl.getUniformLocation(program, "u_panel"), panel);
+}
+function updateSoul()
+{
+  gl.uniform1i(gl.getUniformLocation(program, "u_soul"), soul);
+  gl.uniform1i(gl.getUniformLocation(program, "u_soul2"), soul2);
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowUp") {
+    camera[0] += Math.sin(camera[4]) * Math.cos(camera[3]) * 6;
+    camera[1] += Math.sin(camera[3]) * 6;
+    camera[2] += Math.cos(camera[4]) * Math.cos(camera[3]) * 6;
+  }
+  if (e.key === "ArrowDown") {
+    camera[0] -= Math.sin(camera[4]) * Math.cos(camera[3]) * 6;
+    camera[1] -= Math.sin(camera[3]) * 6;
+    camera[2] -= Math.cos(camera[4]) * Math.cos(camera[3]) * 6;
+  }
+  if (e.key === "ArrowLeft") {
+    camera[4] -= 0.05;
+    //camera[0] -= 1;
+  }
+  if (e.key === "ArrowRight") {
+    camera[4] += 0.05;
+    //camera[0] += 1;
+  }
+  if (e.key === "W" || e.key === 'w') {
+    camera[3] -= 0.05;
+  }
+  if (e.key === "S" || e.key === 's') {
+    camera[3] += 0.05;
+  }
+  if (e.key === "E" || e.key === 'e') {
+    camera[1] -= 3;
+  }
+  if (e.key === "D" || e.key === 'd') {
+    camera[1] += 3;
+  }
+  if (e.key === "Y" || e.key === 'y') {
+    if (panel > panelsInPage)
+    {
+      panel = 1;
+      page += 1;
+      panelsInPage = panelPerPage[page-1];
+    }
+    updatePanel();
+    panel+=1;
+  }
+  if (e.key == 'U' || e.key == 'u')
+  {
+    if (soul%2 == 1)
+    {
+      soul += 2;
+    }
+    else
+    {
+      soul += 3;
+    }
+
+    if (soul2%2 == 1)
+    {
+      soul2 += 2;
+    }
+    else
+    {
+      soul2 += 3;
+    }
+  }
+
+  if (soul%2 == 0)
+  {
+    soul ++
+  }
+  else
+  {
+    soul --
+  }
+
+  if (soul2%2 == 0)
+  {
+    soul2 ++
+  }
+  else
+  {
+    soul2 --
+  }
+
+  if (soul >= souls*2 )
+  {
+    soul = 0;
+  }
+  if (soul2 >= souls*2 )
+  {
+    soul2 = 0;
+  }
+
+  updateSoul();
+
+  console.log(soul);
+
+  updateCameraValues(); // send updated array to GLSL
+});
+
+
+
+
+// Render loop
+let start = Date.now();
+function render(){
+    const t = (Date.now()-start)*0.001;
+    gl.uniform1f(uTime,t);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
